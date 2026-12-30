@@ -1,0 +1,374 @@
+namespace tier0blood
+
+// tier0-blood: keyless free-search backend (HN Algolia + Wikipedia + OpenAlex).
+// Output/exit parity with tier0-search --backend free (python):
+//   [hn] Title — https://news.ycombinator.com/item?id=<id> (<pts> pts)
+//   [wiki] Title — https://en.wikipedia.org/wiki/<Title_Underscore> :: <snippet<=160, tags stripped>
+//   [openalex] Name — <doi or id>
+//   [src] unavailable: <reason>   (per-source failure isolation, stdout)
+// Exit: 0 iff >=1 hit total, 1 if none, 2 usage (handled by wrapper for main argv errors).
+// No keys, no logins, no cookies. Queries leave the machine only to the 3 https hosts.
+
+// --- URL builders (pure) ---
+
+pub fn hn_url(q: str, limit: u64) -> str {
+    let u = "https://hn.algolia.com/api/v1/search?query="
+    std.url.encode_form(mut u, q)
+    "${u}&tags=story&hitsPerPage=${limit}"
+}
+
+pub fn wiki_url(q: str, limit: u64) -> str {
+    let u = "https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch="
+    std.url.encode_form(mut u, q)
+    "${u}&format=json&srlimit=${limit}"
+}
+
+pub fn openalex_url(q: str, limit: u64) -> str {
+    let u = "https://api.openalex.org/works?search="
+    std.url.encode_form(mut u, q)
+    "${u}&per-page=${limit}"
+}
+
+// --- Pure parsers: JSON body bytes -> formatted lines ---
+
+pub fn hn_lines(body: [u8], limit: u64) -> Vec<str> fails { std.json.Bad } {
+    let root = std.json.Cursor.new(body)
+    let hits = root.field("hits")?
+    let lines: Vec<str> = []
+    let count = 0u64
+    while count < limit {
+        let el = hits.next_elem()?
+        match el {
+            .Some(h) => {
+                match h.get_field("objectID")? {
+                    .Some(idc) => {
+                        let id = idc.as_str()?
+                        let title = h.str_or("title", "?")?
+                        let pts = h.u64_or("points", 0u64)?
+                        lines.push("[hn] ${title} — https://news.ycombinator.com/item?id=${id} (${pts} pts)")
+                        count = count + 1u64
+                    }
+                    .None => ()
+                }
+            }
+            .None => break
+        }
+    }
+    lines
+}
+
+fn strip_tags(s: str) -> str {
+    let parts = s.split("<")
+    let out = parts[0].clone()
+    let i = 1u64
+    while i < parts.len() {
+        let seg = parts[i].split(">")
+        let j = 1u64
+        while j < seg.len() {
+            if j > 1u64 {
+                out = "${out}>"
+            }
+            out = "${out}${seg[j]}"
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+fn truncate160(move s: str) -> str {
+    if s.len() > 160u64 {
+        s[0..s.floor_char_boundary(160u64)].clone()
+    } else {
+        s
+    }
+}
+
+fn underscore(s: str) -> str {
+    let parts = s.split(" ")
+    let out = parts[0].clone()
+    let i = 1u64
+    while i < parts.len() {
+        out = "${out}_${parts[i]}"
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn wiki_error_code(body: [u8]) -> Option<str> fails { std.json.Bad } {
+    let root = std.json.Cursor.new(body)
+    match root.get_field("error")? {
+        .Some(e) => e.opt_str("code")?,
+        .None => .None
+    }
+}
+
+pub fn wiki_lines(body: [u8], limit: u64) -> Vec<str> fails { std.json.Bad } {
+    let root = std.json.Cursor.new(body)
+    match root.get_field("error")? {
+        .Some(_) => return []
+        .None => ()
+    }
+    let search = root.field("query")?.field("search")?
+    let lines: Vec<str> = []
+    let count = 0u64
+    while count < limit {
+        let el = search.next_elem()?
+        match el {
+            .Some(h) => {
+                let title = h.str_or("title", "?")?
+                let snippet = h.str_or("snippet", "")?
+                let clean = truncate160(move strip_tags(snippet))
+                lines.push("[wiki] ${title} — https://en.wikipedia.org/wiki/${underscore(title)} :: ${clean}")
+                count = count + 1u64
+            }
+            .None => break
+        }
+    }
+    lines
+}
+
+pub fn openalex_lines(body: [u8], limit: u64) -> Vec<str> fails { std.json.Bad } {
+    let root = std.json.Cursor.new(body)
+    let results = root.field("results")?
+    let lines: Vec<str> = []
+    let count = 0u64
+    while count < limit {
+        let el = results.next_elem()?
+        match el {
+            .Some(w) => {
+                let name = w.str_or("display_name", "?")?
+                let link = match w.opt_str("doi")? {
+                    .Some(d) => if d.is_empty() { w.str_or("id", "")? } else { d },
+                    .None => w.str_or("id", "")?
+                }
+                lines.push("[openalex] ${name} — ${link}")
+                count = count + 1u64
+            }
+            .None => break
+        }
+    }
+    lines
+}
+
+// --- Transport (host-touching) ---
+
+fn fetch(url: str) -> str needs { http.Client } fails { http.ClientError } {
+    let r = http.Client.get(url)?
+    let ok = r.filter_status_ok()?
+    ok.text()?
+}
+
+fn print_unavailable(src: str, detail: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("[${src}] unavailable: ${detail}\n")?
+}
+
+fn run_hn(q: str, limit: u64) -> u64 needs { http.Client, std.sys.Stdio } fails { std.sys.IoError } {
+    let body = try {
+        fetch(hn_url(q, limit))?
+    } catch {
+        e => {
+            print_unavailable("hn", http.ClientError.describe(e))?
+            return 0u64
+        }
+    }
+    let lines = try {
+        hn_lines(std.bytes.of_str(body).view_of(), limit)?
+    } catch {
+        _ => {
+            print_unavailable("hn", "parse")?
+            return 0u64
+        }
+    }
+    for line in lines {
+        std.sys.Stdio.write_out("${line}\n")?
+    }
+    lines.len()
+}
+
+fn run_wiki(q: str, limit: u64) -> u64 needs { http.Client, std.sys.Stdio } fails { std.sys.IoError } {
+    let body = try {
+        fetch(wiki_url(q, limit))?
+    } catch {
+        e => {
+            print_unavailable("wiki", http.ClientError.describe(e))?
+            return 0u64
+        }
+    }
+    let bytes = std.bytes.of_str(body).view_of()
+    let code = try {
+        wiki_error_code(bytes)?
+    } catch {
+        _ => {
+            print_unavailable("wiki", "parse")?
+            return 0u64
+        }
+    }
+    match code {
+        .Some(c) => {
+            print_unavailable("wiki", c)?
+            return 0u64
+        }
+        .None => ()
+    }
+    let lines = try {
+        wiki_lines(bytes, limit)?
+    } catch {
+        _ => {
+            print_unavailable("wiki", "parse")?
+            return 0u64
+        }
+    }
+    for line in lines {
+        std.sys.Stdio.write_out("${line}\n")?
+    }
+    lines.len()
+}
+
+fn run_openalex(q: str, limit: u64) -> u64 needs { http.Client, std.sys.Stdio } fails { std.sys.IoError } {
+    let body = try {
+        fetch(openalex_url(q, limit))?
+    } catch {
+        e => {
+            print_unavailable("openalex", http.ClientError.describe(e))?
+            return 0u64
+        }
+    }
+    let lines = try {
+        openalex_lines(std.bytes.of_str(body).view_of(), limit)?
+    } catch {
+        _ => {
+            print_unavailable("openalex", "parse")?
+            return 0u64
+        }
+    }
+    for line in lines {
+        std.sys.Stdio.write_out("${line}\n")?
+    }
+    lines.len()
+}
+
+// --- Entry ---
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() < 1u64 {
+        try {
+            std.sys.Stdio.write_out("usage: tier0-blood <query> [limit]\n")?
+        } catch {
+            _ => ()
+        }
+        return 2u8
+    }
+    let q = args[0]
+    let limit = 5u64
+    if args.len() > 1u64 {
+        match parse_limit(args[1]) {
+            .Some(v) => limit = v,
+            .None => return 2u8
+        }
+    }
+    provide { tls.Unaudited } {
+        provide { http.Client.Host } {
+            provide { http.tls.Live } {
+            try {
+                let hits = 0u64
+                hits = hits + run_hn(q, limit)?
+                hits = hits + run_wiki(q, limit)?
+                hits = hits + run_openalex(q, limit)?
+                if hits > 0u64 { 0u8 } else { 1u8 }
+            } catch {
+                _ => 1u8
+            }
+            }
+        }
+    }
+}
+
+fn parse_limit(s: str) -> Option<u64> {
+    if s.is_empty() {
+        return .None
+    }
+    let v = 0u64
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        v = v * 10u64 + (b - 48u8).to_u64()
+        i = i + 1u64
+    }
+    if v == 0u64 {
+        .Some(1u64)
+    } else {
+        .Some(v)
+    }
+}
+
+test "hn parses hits and skips missing objectID" {
+    let body = "{\"hits\":[{\"objectID\":\"123\",\"title\":\"Hello World\",\"points\":42},{\"objectID\":\"124\",\"title\":\"Second\",\"points\":3},{\"title\":\"NoId\",\"points\":9}]}"
+    let lines = hn_lines(std.bytes.of_str(body).view_of(), 5)?
+    assert lines.len() == 2
+    assert lines[0] == "[hn] Hello World — https://news.ycombinator.com/item?id=123 (42 pts)"
+    assert lines[1] == "[hn] Second — https://news.ycombinator.com/item?id=124 (3 pts)"
+}
+
+test "wiki strips tags and underscores title" {
+    let body = "{\"query\":{\"search\":[{\"title\":\"Foo Bar\",\"snippet\":\"A <b>bold</b> thing\"}]}}"
+    let lines = wiki_lines(std.bytes.of_str(body).view_of(), 5)?
+    assert lines.len() == 1
+    assert lines[0] == "[wiki] Foo Bar — https://en.wikipedia.org/wiki/Foo_Bar :: A bold thing"
+}
+
+test "wiki error payload surfaces code" {
+    let body = "{\"error\":{\"code\":\"cirrussearch-too-busy-error\",\"info\":\"busy\"}}"
+    let code = wiki_error_code(std.bytes.of_str(body).view_of())?
+    assert code == .Some("cirrussearch-too-busy-error")
+    let lines = wiki_lines(std.bytes.of_str(body).view_of(), 5)?
+    assert lines.len() == 0
+}
+
+test "openalex prefers doi, falls back to id on null" {
+    let body = "{\"results\":[{\"display_name\":\"Paper One\",\"doi\":\"https://doi.org/10.1/x\",\"id\":\"https://openalex.org/W1\"},{\"display_name\":\"Paper Two\",\"doi\":null,\"id\":\"https://openalex.org/W2\"}]}"
+    let lines = openalex_lines(std.bytes.of_str(body).view_of(), 5)?
+    assert lines.len() == 2
+    assert lines[0] == "[openalex] Paper One — https://doi.org/10.1/x"
+    assert lines[1] == "[openalex] Paper Two — https://openalex.org/W2"
+}
+
+test "wiki truncation respects utf8 boundary" {
+    let snip = build_unicode_snippet()
+    let body = "{\"query\":{\"search\":[{\"title\":\"T\",\"snippet\":\"${snip}\"}]}}"
+    let lines = wiki_lines(std.bytes.of_str(body).view_of(), 5)?
+    assert lines.len() == 1
+    let expect_snip = build_unicode_snippet_79a()
+    assert lines[0] == "[wiki] T \u{2014} https://en.wikipedia.org/wiki/T :: ${expect_snip}"
+}
+
+fn build_unicode_snippet() -> str {
+    let out = "a"
+    let i = 0u64
+    while i < 100u64 {
+        out = "${out}\u{00e9}"
+        i = i + 1u64
+    }
+    "${out} tail"
+}
+
+fn build_unicode_snippet_79a() -> str {
+    let out = "a"
+    let i = 0u64
+    while i < 79u64 {
+        out = "${out}\u{00e9}"
+        i = i + 1u64
+    }
+    out
+}
+
+test "url builders encode query" {
+    assert hn_url("a b&c", 3u64) == "https://hn.algolia.com/api/v1/search?query=a+b%26c&tags=story&hitsPerPage=3"
+    assert parse_limit("42") == .Some(42u64)
+    assert parse_limit("x") == .None
+    assert parse_limit("0") == .Some(1u64)
+}
