@@ -286,7 +286,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
 }
 
 fn parse_limit(s: str) -> Option<u64> {
-    if s.is_empty() {
+    if s.is_empty() || s.len() > 9u64 {
         return .None
     }
     let v = 0u64
@@ -371,4 +371,5 @@ test "url builders encode query" {
     assert parse_limit("42") == .Some(42u64)
     assert parse_limit("x") == .None
     assert parse_limit("0") == .Some(1u64)
+    assert parse_limit("99999999999999999999") == .None
 }
