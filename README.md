@@ -15,6 +15,8 @@ Exit codes: `0` ≥1 hit · `1` no hits / all sources unavailable (per-source
 No API keys, no logins, no cookies. Part of the `tier0-search` kit
 (`--backend blood`); the Python `--backend free` is the fallback.
 
+Sibling project: [No-Expire QR](https://rajat397.github.io/qr-noexpire/) — static QR generator + expiry checker, 100% in-browser.
+
 ## Build
 
 Requires Blood 0.0.28 (`blood-0.0.28-linux-x86_64.tar.gz` from
